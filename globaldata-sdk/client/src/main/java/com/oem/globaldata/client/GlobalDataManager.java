@@ -12,8 +12,11 @@ import com.oem.globaldata.ipc.IGlobalDataTransport;
 import com.oem.globaldata.ipc.Wire;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executor;
@@ -22,6 +25,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import java.util.function.UnaryOperator;
 
 /**
@@ -36,21 +40,68 @@ public final class GlobalDataManager implements AutoCloseable {
     private final Context context;
     /** 同一 manager 的读写、授权和初始订阅按提交顺序执行。 */
     private final ExecutorService io = Executors.newSingleThreadExecutor();
-    /** Binder 死亡后周期重连，不占用业务 I/O 线程。 */
+    /** Binder 死亡后按间隔排入重连任务。 */
     private final ScheduledExecutorService reconnect = Executors.newSingleThreadScheduledExecutor();
     /** 存活的订阅集合，供死亡通知、重连与关闭时遍历。 */
     private final List<BaseSub> subscriptions = new CopyOnWriteArrayList<>();
+    /** 协调去重、退订入队和关闭。持锁时不执行 Binder 或调用业务回调。 */
+    private final Object subscriptionLock = new Object();
+    private final Map<DataObserveIdentity, DataSub<?>> dataSubscriptions = new HashMap<>();
+    private final DataObservationSource dataObservationSource;
     /** 已验证 capability 的 Binder 代理；volatile 保证跨线程可见。 */
     private volatile IGlobalDataTransport remote;
     /** 关闭后不再连接或安排重试。 */
     private volatile boolean closed;
-    /** 防止同一故障启动多个周期重试任务。 */
+    /** 由 subscriptionLock 保护，最多保留一个定时器和一条在途重连任务。 */
     private ScheduledFuture<?> retryTask;
+    private boolean retryQueued;
+    private long reconnectGeneration;
     /** 服务进程退出时使连接与旧订阅 ID 失效。 */
     private final IBinder.DeathRecipient death = this::onDeath;
 
     /** 仅由 GlobalDataSdk.connect 建立，传入的是 Application Context。 */
-    GlobalDataManager(Context context) { this.context = context; }
+    GlobalDataManager(Context context) { this(context, null); }
+
+    /** 用于替换数据订阅的 Binder 边界，JVM 测试可控制注册、读回和断线顺序。 */
+    GlobalDataManager(Context context, DataObservationSource source) {
+        this.context = context;
+        this.dataObservationSource = source == null ? new BinderDataObservationSource() : source;
+    }
+
+    interface DataObservationSource {
+        DataObservationConnection connect();
+        <T> DataSnapshot<T> read(DataKey<T> key);
+    }
+
+    interface DataObservationConnection {
+        Object identity();
+        long subscribe(DataKey<?> key, Runnable changed, Consumer<String> resync);
+        void unsubscribe(long id);
+    }
+
+    private final class BinderDataObservationSource implements DataObservationSource {
+        @Override public DataObservationConnection connect() {
+            IGlobalDataTransport transport = transport();
+            return new DataObservationConnection() {
+                @Override public Object identity() { return transport.asBinder(); }
+
+                @Override public long subscribe(DataKey<?> key, Runnable changed, Consumer<String> resync) {
+                    IDataObserver observer = new IDataObserver.Stub() {
+                        @Override public void onDataChanged(Bundle event) { changed.run(); }
+                        @Override public void onResyncRequired(String epoch) { resync.accept(epoch); }
+                    };
+                    try { return transport.subscribeData(key.wire(), observer); }
+                    catch (RemoteException e) { throw failed(e); }
+                }
+
+                @Override public void unsubscribe(long id) {
+                    try { transport.unsubscribeData(id); } catch (RemoteException ignored) {}
+                }
+            };
+        }
+
+        @Override public <T> DataSnapshot<T> read(DataKey<T> key) { return readBlocking(key); }
+    }
 
     /** 阻止同步 Binder I/O 占用主线程，避免界面卡顿或 ANR。 */
     private static void background() {
@@ -117,49 +168,66 @@ public final class GlobalDataManager implements AutoCloseable {
         return new GlobalDataException(Wire.STORAGE_UNAVAILABLE, "Binder transport failed", e);
     }
     /** Binder 死亡可能发生在任意 Binder 线程，旧订阅 ID 已不能继续使用。 */
-    private void onDeath() {
+    void onDeath() {
         TLog.w(TAG, "binder died subscriptions=" + subscriptions.size());
-        synchronized (this) { remote = null; }
-        for (BaseSub sub : subscriptions) {
-            // 重连后必须向新服务实例重新注册。
-            sub.registeredBinder = null;
-            sub.resync();
-        }
-        scheduleRetry();
-    }
-    /** 每两秒重试，恢复数据订阅后主动读当前值；离线事件不会补发。 */
-    private synchronized void scheduleRetry() {
-        if (closed || (retryTask != null && !retryTask.isDone())) return;
-        TLog.d(TAG, "reconnect scheduled");
-        retryTask = reconnect.scheduleWithFixedDelay(() -> {
+        synchronized (this) {
             if (closed) return;
-            try {
-                IGlobalDataTransport t = transport();
-                TLog.d(TAG, "reconnect transport ready subscriptions=" + subscriptions.size());
-                for (BaseSub sub : subscriptions) {
-                    try {
-                        sub.register(t);
-                        // 数据通知只提示变化，重连后需读取权威当前值。
-                        if (sub instanceof DataSub<?>) io.execute(((DataSub<?>) sub)::refresh);
-                    } catch (GlobalDataException e) {
-                        if (e.status == Wire.PERMISSION_DENIED) {
-                            // 授权失效的订阅不无限重试；交给业务决定是否重新申请。
-                            sub.notifyFailure(e);
-                            sub.close();
-                        } else throw e;
+            remote = null;
+        }
+        synchronized (subscriptionLock) {
+            if (closed) return;
+            ++reconnectGeneration;
+            if (retryTask == null) {
+                TLog.d(TAG, "reconnect scheduled");
+                retryTask = reconnect.scheduleWithFixedDelay(this::queueReconnect, 1, 2, TimeUnit.SECONDS);
+            }
+        }
+        for (BaseSub sub : subscriptions) sub.resync();
+    }
+    /** 和首次注册、退订排入同一个队列，防止停用期间仍在进行第二次 Binder 注册。 */
+    private void queueReconnect() {
+        synchronized (subscriptionLock) {
+            if (closed || retryQueued || retryTask == null) return;
+            retryQueued = true;
+            io.execute(this::restoreSubscriptions);
+        }
+    }
+
+    private void restoreSubscriptions() {
+        long generation;
+        synchronized (subscriptionLock) { generation = reconnectGeneration; }
+        try {
+            if (closed) return;
+            DataObservationConnection connection = dataObservationSource.connect();
+            TLog.d(TAG, "reconnect transport ready subscriptions=" + subscriptions.size());
+            for (BaseSub sub : subscriptions) {
+                // 尚未完成首次注册的订阅由它自己的队列任务处理。
+                if (sub.stopped || sub.registration == null) continue;
+                try {
+                    if (sub instanceof DataSub<?> data) {
+                        data.register(connection);
+                        data.refresh();
+                    } else {
+                        ((EventSub) sub).register(transport());
                     }
+                } catch (GlobalDataException e) {
+                    if (e.status != Wire.PERMISSION_DENIED) throw e;
+                    // 先移出索引，业务收到终止错误后即可重新发起注册。
+                    if (sub.stop()) sub.notifyFailure(e);
                 }
-                // 所有剩余订阅恢复后取消周期任务。
-                synchronized (GlobalDataManager.this) {
+            }
+            synchronized (subscriptionLock) {
+                // 这次恢复期间若又收到一次死亡通知，由下一次定时任务继续恢复。
+                if (retryTask != null && generation == reconnectGeneration) {
                     retryTask.cancel(false); retryTask = null;
                 }
-                TLog.i(TAG, "reconnect complete");
             }
-            catch (RuntimeException ignored) {
-                TLog.d(TAG, "reconnect pending cause=" + ignored.getClass().getSimpleName());
-                /* 服务可能尚未启动，保留周期重试。 */
-            }
-        }, 1, 2, TimeUnit.SECONDS);
+            TLog.i(TAG, "reconnect complete");
+        } catch (RuntimeException failure) {
+            TLog.d(TAG, "reconnect pending cause=" + failure.getClass().getSimpleName());
+        } finally {
+            synchronized (subscriptionLock) { retryQueued = false; }
+        }
     }
 
     /**
@@ -513,25 +581,66 @@ public final class GlobalDataManager implements AutoCloseable {
     }
     /**
      * 先注册单个 Key 的观察者，再主动读取当前值；后续通知也触发重新读取。
+     * 同一 manager 内，完整地址和 listener 实例均相同的调用复用订阅及首次调用的 Codec 和 Executor。
+     * 每次返回独立的 Future，取消它只取消本次等待。成功时返回同一个句柄，关闭句柄即结束共享订阅。
+     * 首次注册期间共享初始读取。注册成功后，每次重复调用都会重读当前值，读取结果通过原 listener 交付。
      * @param key 要观察的类型化地址
      * @param callbackExecutor 执行 DataListener 回调的 Executor，可传主线程 Executor
      * @param listener 初始值、后续变化、重同步和错误的接收方
-     * @return 成功注册后的可关闭订阅；回调可能在 Future 完成前排入执行器
+     * @return 成功注册后的可关闭订阅；重复调用的 Future 不等待重读完成
      */
     public <T> CompletableFuture<Subscription> observeAndRead(DataKey<T> key,
             Executor callbackExecutor, DataListener<T> listener) {
         TLog.d(TAG, "observe request " + TLog.address(key));
-        return CompletableFuture.supplyAsync(() -> {
-            DataSub<T> sub = new DataSub<>(key, callbackExecutor, listener);
-            // 先纳入 manager 生命周期，Binder 死亡时才能一起恢复。
-            subscriptions.add(sub);
-            // 先注册再读取，缩小初始读取与后续变化之间的漏通知窗口。
-            try { sub.register(transport()); sub.refresh(); return sub; }
-            catch (RuntimeException e) {
-                TLog.w(TAG, "observe failed type=" + e.getClass().getSimpleName());
-                subscriptions.remove(sub); throw e;
+        DataObserveIdentity identity = new DataObserveIdentity(key.store, key.scope,
+                key.ownerPackage, key.key, listener);
+        DataSub<?> sub;
+        synchronized (subscriptionLock) {
+            if (closed) return CompletableFuture.failedFuture(new IllegalStateException("closed"));
+            sub = dataSubscriptions.get(identity);
+            if (sub == null) {
+                DataSub<T> created = new DataSub<>(identity, key, callbackExecutor, listener);
+                dataSubscriptions.put(identity, created);
+                subscriptions.add(created);
+                io.execute(() -> startObservation(created));
+                sub = created;
+            } else {
+                TLog.d(TAG, "observe reused " + TLog.address(key));
+                // 首次注册已经负责读取初始快照。注册完成后的再次调用才请求新的读回。
+                if (sub.ready.isDone() && !sub.ready.isCompletedExceptionally()) {
+                    sub.queueRefresh();
+                }
             }
-        }, io);
+        }
+        // 只返回派生 Future，调用方的 cancel/complete 不会影响共享的注册结果。
+        return sub.ready.thenApply(subscription -> subscription);
+    }
+
+    private void startObservation(DataSub<?> sub) {
+        try {
+            if (sub.stopped) throw new IllegalStateException("closed");
+            sub.register(dataObservationSource.connect());
+            sub.refresh();
+            if (sub.stopped) throw new IllegalStateException("closed");
+            sub.ready.complete(sub);
+        } catch (Throwable failure) {
+            TLog.w(TAG, "observe failed type=" + failure.getClass().getSimpleName());
+            sub.close();
+            sub.ready.completeExceptionally(failure);
+        }
+    }
+
+    /** 数据地址按字段比较，业务 listener 则按实例判断，即使它覆写了 equals。 */
+    private record DataObserveIdentity(int store, int scope, String owner, String key, DataListener<?> listener) {
+        @Override public boolean equals(Object other) {
+            if (!(other instanceof DataObserveIdentity that)) return false;
+            return store == that.store && scope == that.scope && owner.equals(that.owner)
+                    && key.equals(that.key) && listener == that.listener;
+        }
+
+        @Override public int hashCode() {
+            return Objects.hash(store, scope, owner, key, System.identityHashCode(listener));
+        }
     }
     /** @return 复用当前 manager 的无载荷事件门面，不新建 Binder 服务 */
     public GlobalEventBus events() { return new GlobalEventBus(this); }
@@ -579,18 +688,31 @@ public final class GlobalDataManager implements AutoCloseable {
     CompletableFuture<Subscription> subscribe(EventTopic topic, Executor callbackExecutor,
                                                java.util.function.Consumer<EventTopic> listener) {
         TLog.d(TAG, "event subscribe request " + TLog.address(topic));
-        return CompletableFuture.supplyAsync(() -> {
-            EventSub sub = new EventSub(topic, callbackExecutor, listener);
-            // 先纳入 manager，服务进程死亡时才会重新注册。
-            subscriptions.add(sub);
-            try { sub.register(transport()); return sub; }
-            catch (RuntimeException e) {
-                TLog.w(TAG, "event subscribe failed type=" + e.getClass().getSimpleName());
-                subscriptions.remove(sub); throw e;
-            }
-        }, io);
+        synchronized (subscriptionLock) {
+            if (closed) return CompletableFuture.failedFuture(new IllegalStateException("closed"));
+            return CompletableFuture.supplyAsync(() -> {
+                EventSub sub = new EventSub(topic, callbackExecutor, listener);
+                synchronized (subscriptionLock) {
+                    if (closed) throw new IllegalStateException("closed");
+                    subscriptions.add(sub);
+                }
+                try {
+                    sub.register(transport());
+                    if (sub.stopped) throw new IllegalStateException("closed");
+                    return sub;
+                } catch (RuntimeException e) {
+                    TLog.w(TAG, "event subscribe failed type=" + e.getClass().getSimpleName());
+                    sub.close();
+                    throw e;
+                }
+            }, io);
+        }
     }
-    /** 数据与事件订阅共用的 ID、Binder 归属、关闭和重连状态。 */
+
+    /** 保存注册时的服务实例及其退订动作，重连后旧 ID 仍只交给原 Binder。 */
+    private record Registration(Object connection, Runnable unsubscribe) {}
+
+    /** 数据与事件订阅共用的关闭状态，远端注册和退订只在 I/O 队列内执行。 */
     private abstract class BaseSub implements Subscription {
         private static final String TAG = "GlobalDataManager.BaseSub";
 
@@ -598,70 +720,100 @@ public final class GlobalDataManager implements AutoCloseable {
         volatile long id;
         /** 停止标志使已排队但尚未投递的回调不再触达业务代码。 */
         volatile boolean stopped;
-        /** ID 所属的 Binder，防止拿旧 ID 去新服务实例退订。 */
-        volatile IBinder registeredBinder;
-        /** 把本订阅注册到指定服务实例，重复注册同一实例应无动作。 */
-        abstract void register(IGlobalDataTransport transport);
+        Registration registration;
+
+        boolean isRegisteredOn(Object connection) {
+            return registration != null && registration.connection() == connection;
+        }
+
+        void setRegistration(Object connection, long id, Runnable unsubscribe) {
+            Registration previous = registration;
+            this.id = id;
+            registration = new Registration(connection, unsubscribe);
+            if (previous != null) previous.unsubscribe().run();
+        }
+
+        private void releaseRegistration() {
+            Registration previous = registration;
+            registration = null;
+            if (previous != null) previous.unsubscribe().run();
+        }
         /** 仅数据订阅需通知 UI 重同步；事件订阅保持空实现。 */
         void resync() {}
         /** 从 manager 生命周期移除订阅，并在 I/O 线程向原服务实例退订。 */
-        @Override public void close() {
-            if (stopped) return;
-            TLog.d(TAG, "subscription close id=" + id + " type=" + getClass().getSimpleName());
-            stopped = true; subscriptions.remove(this);
-            io.execute(() -> {
-                IGlobalDataTransport t = remote;
-                // 服务已换实例时旧 ID 自动失效，不向新实例发送退订。
-                if (t != null && registeredBinder == t.asBinder()) unsubscribe(t);
-            });
+        @Override public void close() { stop(); }
+
+        boolean stop() {
+            synchronized (subscriptionLock) {
+                if (stopped) return false;
+                TLog.d(TAG, "subscription close id=" + id + " type=" + getClass().getSimpleName());
+                stopped = true;
+                subscriptions.remove(this);
+                if (this instanceof DataSub<?> data) dataSubscriptions.remove(data.identity, data);
+                // 出队时注册可能已经返回，届时再取其真实 ID 并退订。
+                io.execute(this::releaseRegistration);
+                return true;
+            }
         }
         /** 数据订阅可把权限失效通知业务；事件订阅没有错误回调。 */
         void notifyFailure(Throwable error) {}
-        /** 子类选择正确的 Data 或 Event 退订方法。 */
-        abstract void unsubscribe(IGlobalDataTransport t);
     }
-    /** 一个 Key 对应一个远端观察者，收到通知后读取服务端当前快照。 */
+    /** 一组数据地址和 listener 对应一个远端观察者，收到通知后读取当前快照。 */
     private final class DataSub<T> extends BaseSub {
         private static final String TAG = "GlobalDataManager.DataSub";
 
-        /** Key、串行回调执行器和业务监听者绑定在订阅生命周期内。 */
-        final DataKey<T> key; final Executor callback; final DataListener<T> listener;
-        /** oneway Binder 回调不解析业务值，只把读取工作交给 I/O 队列。 */
-        final IDataObserver observer = new IDataObserver.Stub() {
-            /** 通知是变化提示；重新读取可合并连续写入并取得权威当前值。 */
-            @Override public void onDataChanged(Bundle event) {
-                TLog.d(TAG, "data invalidation id=" + id + " " + TLog.address(key));
-                if (!stopped) io.execute(DataSub.this::refresh);
-            }
-            /** 通知队列溢出时先提示业务，再主动读取补齐最新状态。 */
-            @Override public void onResyncRequired(String epoch) {
-                TLog.w(TAG, "data resync required id=" + id);
-                TLog.d(TAG, "data resync epoch=" + epoch + " " + TLog.address(key));
-                resync();
-                io.execute(DataSub.this::refresh);
-            }
-        };
+        final DataObserveIdentity identity;
+        final CompletableFuture<Subscription> ready = new CompletableFuture<>();
+        final DataKey<T> key;
+        final Executor callback;
+        final DataListener<T> listener;
+
         /** 每个订阅单独包装 SerialExecutor，保持它自己的回调顺序。 */
-        DataSub(DataKey<T> key, Executor callback, DataListener<T> listener) {
-            this.key = key; this.callback = new SerialExecutor(callback); this.listener = listener;
+        DataSub(DataObserveIdentity identity, DataKey<T> key, Executor callback, DataListener<T> listener) {
+            this.identity = identity;
+            this.key = key;
+            this.callback = new SerialExecutor(callback);
+            this.listener = listener;
         }
+
         /** 注册单个 Key；远端只返回 ID，初始快照由 refresh 单独读取。 */
-        @Override void register(IGlobalDataTransport t) {
-            if (stopped) return;
-            if (registeredBinder == t.asBinder()) return;
-            try { id = t.subscribeData(key.wire(), observer); }
-            catch (RemoteException e) { throw failed(e); }
+        void register(DataObservationConnection connection) {
+            Object session = connection.identity();
+            if (stopped || isRegisteredOn(session)) return;
+            long id = connection.subscribe(key, this::onDataChanged, this::onResyncRequired);
             // AIDL 只返回 -1 而非详细状态，当前客户端统一映射为权限拒绝。
             if (id <= 0) throw new GlobalDataException(Wire.PERMISSION_DENIED, "data subscription rejected");
-            registeredBinder = t.asBinder();
+            setRegistration(session, id, () -> {
+                TLog.d(TAG, "data unsubscribe id=" + id + " " + TLog.address(key));
+                connection.unsubscribe(id);
+            });
             TLog.d(TAG, "data subscribed id=" + id + " " + TLog.address(key));
+        }
+
+        private void onDataChanged() {
+            TLog.d(TAG, "data invalidation id=" + id + " " + TLog.address(key));
+            queueRefresh();
+        }
+
+        private void onResyncRequired(String epoch) {
+            if (stopped) return;
+            TLog.w(TAG, "data resync required id=" + id);
+            TLog.d(TAG, "data resync epoch=" + epoch + " " + TLog.address(key));
+            resync();
+            queueRefresh();
+        }
+
+        private void queueRefresh() {
+            synchronized (subscriptionLock) {
+                if (!stopped && !closed) io.execute(this::refresh);
+            }
         }
         /** 在后台读当前快照，再按调用方指定的 Executor 交付业务回调。 */
         void refresh() {
             if (stopped) return;
             TLog.d(TAG, "data refresh id=" + id + " " + TLog.address(key));
             try {
-                DataSnapshot<T> snapshot = readBlocking(key);
+                DataSnapshot<T> snapshot = dataObservationSource.read(key);
                 TLog.d(TAG, "data callback queued id=" + id + " present=" + snapshot.present
                         + " revision=" + snapshot.revision);
                 callback.execute(() -> { if (!stopped) listener.onChanged(snapshot); });
@@ -682,12 +834,7 @@ public final class GlobalDataManager implements AutoCloseable {
         @Override void notifyFailure(Throwable error) {
             TLog.w(TAG, "data subscription failed id=" + id
                     + " type=" + error.getClass().getSimpleName());
-            callback.execute(() -> listener.onError(error));
-        }
-        /** 只退订当前 ID；Binder 已死亡时失败可忽略。 */
-        @Override void unsubscribe(IGlobalDataTransport t) {
-            TLog.d(TAG, "data unsubscribe id=" + id + " " + TLog.address(key));
-            try { t.unsubscribeData(id); } catch (RemoteException ignored) {}
+            callback.execute(() -> { if (!closed) listener.onError(error); });
         }
     }
     /** 在线 topic 订阅，不保存事件、也不在重连后重放离线事件。 */
@@ -713,30 +860,39 @@ public final class GlobalDataManager implements AutoCloseable {
             this.topic = topic; this.callback = new SerialExecutor(callback); this.listener = listener;
         }
         /** 在新服务实例重新注册 topic；旧服务期间的事件不会补发。 */
-        @Override void register(IGlobalDataTransport t) {
-            if (stopped) return;
-            if (registeredBinder == t.asBinder()) return;
+        void register(IGlobalDataTransport t) {
+            Object session = t.asBinder();
+            if (stopped || isRegisteredOn(session)) return;
+            long id;
             try { id = t.subscribeEvent(topic.wire(), observer); }
             catch (RemoteException e) { throw failed(e); }
             // AIDL 失败只返回 -1，无法仅从这里区分权限和数量限制。
             if (id <= 0) throw new GlobalDataException(Wire.PERMISSION_DENIED, "event subscription rejected");
-            registeredBinder = t.asBinder();
+            setRegistration(session, id, () -> {
+                TLog.d(TAG, "event unsubscribe id=" + id + " " + TLog.address(topic));
+                try { t.unsubscribeEvent(id); } catch (RemoteException ignored) {}
+            });
             TLog.d(TAG, "event subscribed id=" + id + " " + TLog.address(topic));
-        }
-        /** 仅对注册该 ID 的服务实例退订。 */
-        @Override void unsubscribe(IGlobalDataTransport t) {
-            TLog.d(TAG, "event unsubscribe id=" + id + " " + TLog.address(topic));
-            try { t.unsubscribeEvent(id); } catch (RemoteException ignored) {}
         }
     }
     /** 停止重连和新任务，关闭所有订阅并解除 Binder 死亡监听。 */
     @Override public void close() {
-        TLog.d(TAG, "manager close subscriptions=" + subscriptions.size());
-        closed = true;
-        // 先排入各订阅的退订动作，再停止 I/O 执行器接收新任务。
-        for (BaseSub sub : subscriptions) sub.close();
-        io.shutdown(); reconnect.shutdownNow();
+        synchronized (subscriptionLock) {
+            if (closed) return;
+            TLog.d(TAG, "manager close subscriptions=" + subscriptions.size());
+            closed = true;
+            // 标记所有在途订阅为停止，退订排在注册任务后，Binder 返还 ID 后即可清理。
+            for (BaseSub sub : subscriptions) sub.close();
+            if (retryTask != null) { retryTask.cancel(false); retryTask = null; }
+            reconnect.shutdownNow();
+            io.execute(this::disconnect);
+            io.shutdown();
+        }
+    }
+
+    private synchronized void disconnect() {
         IGlobalDataTransport t = remote;
+        remote = null;
         if (t != null) t.asBinder().unlinkToDeath(death, 0);
     }
 }

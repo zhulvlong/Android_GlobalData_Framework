@@ -5,6 +5,7 @@
         <activity android:name=".MemoryFloatDemoActivity" android:exported="false" />
         <activity android:name=".MemoryDoubleDemoActivity" android:exported="false" />
         <activity android:name=".MemoryBooleanDemoActivity" android:exported="false" />
+        <activity android:name=".ObserveAndReadDemoActivity" android:exported="false" />
         <activity android:name=".MemoryStringDemoActivity" android:exported="false" />
         <activity android:name=".MemoryObjectDemoActivity" android:exported="false" />
         <activity android:name=".MemoryListDemoActivity" android:exported="false" />
