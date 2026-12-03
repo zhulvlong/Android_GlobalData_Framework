@@ -20,6 +20,101 @@ public final class DataObservationRefreshTest {
     private static final DataKey<Boolean> OTHER_KEY =
             DataKey.of(Wire.MEMORY, Wire.USER_CE, "test.owner", "other", Codecs.BOOLEAN);
 
+    @Test public void observeRegistersOnceAndWaitsForAChange() throws Exception {
+        FakeSource source = new FakeSource();
+        RecordingListener listener = new RecordingListener();
+        try (GlobalDataManager manager = new GlobalDataManager(null, source)) {
+            Subscription first = get(manager.observe(KEY, Runnable::run, listener));
+            assertSame(first, get(manager.observe(KEY, Runnable::run, listener)));
+            drainIo(manager);
+            assertEquals(1, source.registrations.get());
+            assertEquals(0, source.reads.get());
+            assertTrue(listener.snapshots.isEmpty());
+
+            source.changed.run();
+            assertEquals(1L, next(listener.snapshots).revision);
+            assertEquals(1, source.reads.get());
+        }
+    }
+
+    @Test public void observeSignalsOverflowAndReconnectWithoutReading() throws Exception {
+        FakeSource source = new FakeSource();
+        RecordingListener listener = new RecordingListener();
+        try (GlobalDataManager manager = new GlobalDataManager(null, source)) {
+            Subscription handle = get(manager.observe(KEY, Runnable::run, listener));
+            source.resync.accept("test");
+            next(listener.resyncs);
+            drainIo(manager);
+            assertEquals(0, source.reads.get());
+
+            source.session = new Object();
+            manager.onDeath();
+            next(listener.resyncs);
+            await(source.registeredAgain);
+            drainIo(manager);
+            assertSame(handle, get(manager.observe(KEY, Runnable::run, listener)));
+            assertEquals(2, source.registrations.get());
+            assertEquals(0, source.reads.get());
+            assertTrue(listener.snapshots.isEmpty());
+
+            source.changed.run();
+            next(listener.snapshots);
+            assertEquals(1, source.reads.get());
+        }
+    }
+
+    @Test public void storeObserveAndObserveAndReadShareAndUpgradeTheSubscription() throws Exception {
+        FakeSource source = new FakeSource();
+        RecordingListener listener = new RecordingListener();
+        try (GlobalDataManager manager = new GlobalDataManager(null, source)) {
+            GlobalStore store = manager.memory(KEY.scope, KEY.ownerPackage);
+            Subscription handle = get(store.observe(KEY.key, KEY.codec, Runnable::run, listener));
+            assertEquals(0, source.reads.get());
+
+            assertSame(handle, get(store.observeAndRead(KEY.key, KEY.codec, Runnable::run, listener)));
+            next(listener.snapshots);
+            assertSame(handle, get(store.observe(KEY.key, KEY.codec, Runnable::run, listener)));
+            drainIo(manager);
+            assertEquals(1, source.registrations.get());
+            assertEquals(1, source.reads.get());
+
+            source.resync.accept("test");
+            next(listener.resyncs);
+            next(listener.snapshots);
+            assertEquals(2, source.reads.get());
+
+            source.session = new Object();
+            manager.onDeath();
+            next(listener.resyncs);
+            next(listener.snapshots);
+            assertEquals(2, source.registrations.get());
+            assertEquals(3, source.reads.get());
+        }
+    }
+
+    @Test public void observeAndReadDuringPendingObserveRequestsExactlyOneInitialRead() throws Exception {
+        FakeSource source = new FakeSource();
+        Gate registration = new Gate();
+        source.firstRegistrationGate = registration;
+        RecordingListener listener = new RecordingListener();
+        try (GlobalDataManager manager = new GlobalDataManager(null, source)) {
+            CompletableFuture<Subscription> first = manager.observe(KEY, Runnable::run, listener);
+            await(registration.entered);
+            CompletableFuture<Subscription> second = manager.observeAndRead(KEY, Runnable::run, listener);
+            CompletableFuture<Subscription> third = manager.observeAndRead(KEY, Runnable::run, listener);
+            registration.release.countDown();
+
+            assertSame(get(first), get(second));
+            assertSame(get(first), get(third));
+            drainIo(manager);
+            assertEquals(1, source.registrations.get());
+            assertEquals(1, source.reads.get());
+            assertEquals(1, listener.snapshots.size());
+        } finally {
+            registration.release.countDown();
+        }
+    }
+
     @Test public void repeatedCallReadsAgainAndDeliversUnchangedRevision() throws Exception {
         FakeSource source = new FakeSource();
         RecordingListener listener = new RecordingListener();
@@ -131,6 +226,11 @@ public final class DataObservationRefreshTest {
         return future.get(5, TimeUnit.SECONDS);
     }
 
+    private static void drainIo(GlobalDataManager manager) throws Exception {
+        // 新 listener 的注册和此前任务使用同一条 I/O 队列。
+        get(manager.observe(OTHER_KEY, Runnable::run, new RecordingListener())).close();
+    }
+
     private static <T> T next(BlockingQueue<T> queue) throws InterruptedException {
         T value = queue.poll(5, TimeUnit.SECONDS);
         assertTrue("timed out waiting for listener", value != null);
@@ -144,8 +244,10 @@ public final class DataObservationRefreshTest {
     private static final class RecordingListener implements DataListener<Boolean> {
         final BlockingQueue<DataSnapshot<Boolean>> snapshots = new LinkedBlockingQueue<>();
         final BlockingQueue<Throwable> errors = new LinkedBlockingQueue<>();
+        final BlockingQueue<Boolean> resyncs = new LinkedBlockingQueue<>();
 
         @Override public void onChanged(DataSnapshot<Boolean> snapshot) { snapshots.add(snapshot); }
+        @Override public void onResyncRequired() { resyncs.add(true); }
         @Override public void onError(Throwable failure) { errors.add(failure); }
     }
 
@@ -168,15 +270,27 @@ public final class DataObservationRefreshTest {
         final AtomicInteger registrations = new AtomicInteger();
         final AtomicInteger reads = new AtomicInteger();
         final CountDownLatch unsubscribed = new CountDownLatch(1);
+        final CountDownLatch registeredAgain = new CountDownLatch(1);
+        volatile Object session = new Object();
+        volatile Runnable changed;
+        volatile Consumer<String> resync;
+        volatile Gate firstRegistrationGate;
         volatile Gate readGate;
         volatile Gate otherRegistrationGate;
         volatile RuntimeException failure;
 
         @Override public GlobalDataManager.DataObservationConnection connect() { return this; }
-        @Override public Object identity() { return this; }
+        @Override public Object identity() { return session; }
 
         @Override public long subscribe(DataKey<?> key, Runnable changed, Consumer<String> resync) {
-            if (KEY.key.equals(key.key)) return registrations.incrementAndGet();
+            if (KEY.key.equals(key.key)) {
+                this.changed = changed;
+                this.resync = resync;
+                int count = registrations.incrementAndGet();
+                if (count == 1 && firstRegistrationGate != null) firstRegistrationGate.pause();
+                if (count > 1) registeredAgain.countDown();
+                return count;
+            }
             if (otherRegistrationGate != null) otherRegistrationGate.pause();
             return 100;
         }

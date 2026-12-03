@@ -206,7 +206,7 @@ public final class GlobalDataManager implements AutoCloseable {
                 try {
                     if (sub instanceof DataSub<?> data) {
                         data.register(connection);
-                        data.refresh();
+                        if (data.readOnResync) data.refresh();
                     } else {
                         ((EventSub) sub).register(transport());
                     }
@@ -580,10 +580,24 @@ public final class GlobalDataManager implements AutoCloseable {
         return acl(topic.wire(), targetPackage, rights, false, false);
     }
     /**
+     * 监听单个 Key，收到变更通知后才读取当前快照。注册、重复调用及重同步均不主动读取。
+     * 同一 manager 内，完整地址和 listener 实例相同的调用共享订阅及首次调用的 Codec 和 Executor。
+     * @param key 要观察的类型化地址
+     * @param callbackExecutor 执行 DataListener 回调的 Executor
+     * @param listener 变更快照、重同步和错误的接收方
+     * @return 服务端注册成功后得到的可关闭订阅
+     */
+    public <T> CompletableFuture<Subscription> observe(DataKey<T> key,
+            Executor callbackExecutor, DataListener<T> listener) {
+        return observeInternal(key, callbackExecutor, listener, false);
+    }
+
+    /**
      * 先注册单个 Key 的观察者，再主动读取当前值；后续通知也触发重新读取。
      * 同一 manager 内，完整地址和 listener 实例均相同的调用复用订阅及首次调用的 Codec 和 Executor。
      * 每次返回独立的 Future，取消它只取消本次等待。成功时返回同一个句柄，关闭句柄即结束共享订阅。
      * 首次注册期间共享初始读取。注册成功后，每次重复调用都会重读当前值，读取结果通过原 listener 交付。
+     * 与 observe 共享订阅时，本次调用会请求读回，并为该订阅启用重同步时自动读回。
      * @param key 要观察的类型化地址
      * @param callbackExecutor 执行 DataListener 回调的 Executor，可传主线程 Executor
      * @param listener 初始值、后续变化、重同步和错误的接收方
@@ -591,7 +605,12 @@ public final class GlobalDataManager implements AutoCloseable {
      */
     public <T> CompletableFuture<Subscription> observeAndRead(DataKey<T> key,
             Executor callbackExecutor, DataListener<T> listener) {
-        TLog.d(TAG, "observe request " + TLog.address(key));
+        return observeInternal(key, callbackExecutor, listener, true);
+    }
+
+    private <T> CompletableFuture<Subscription> observeInternal(DataKey<T> key,
+            Executor callbackExecutor, DataListener<T> listener, boolean readNow) {
+        TLog.d(TAG, "observe request readNow=" + readNow + " " + TLog.address(key));
         DataObserveIdentity identity = new DataObserveIdentity(key.store, key.scope,
                 key.ownerPackage, key.key, listener);
         DataSub<?> sub;
@@ -599,16 +618,20 @@ public final class GlobalDataManager implements AutoCloseable {
             if (closed) return CompletableFuture.failedFuture(new IllegalStateException("closed"));
             sub = dataSubscriptions.get(identity);
             if (sub == null) {
-                DataSub<T> created = new DataSub<>(identity, key, callbackExecutor, listener);
+                DataSub<T> created = new DataSub<>(identity, key, callbackExecutor, listener, readNow);
                 dataSubscriptions.put(identity, created);
                 subscriptions.add(created);
                 io.execute(() -> startObservation(created));
                 sub = created;
             } else {
                 TLog.d(TAG, "observe reused " + TLog.address(key));
-                // 首次注册已经负责读取初始快照。注册完成后的再次调用才请求新的读回。
-                if (sub.ready.isDone() && !sub.ready.isCompletedExceptionally()) {
-                    sub.queueRefresh();
+                if (readNow) {
+                    boolean firstReadRequest = !sub.readOnResync;
+                    sub.readOnResync = true;
+                    // 若首次注册已经决定跳过读取，新到的首个读取请求须单独入队。
+                    // 否则在注册期间共用初始读取，注册成功后的调用每次都读回。
+                    boolean registered = sub.ready.isDone() && !sub.ready.isCompletedExceptionally();
+                    if (registered || (firstReadRequest && sub.initialReadDecided)) sub.queueRefresh();
                 }
             }
         }
@@ -620,7 +643,12 @@ public final class GlobalDataManager implements AutoCloseable {
         try {
             if (sub.stopped) throw new IllegalStateException("closed");
             sub.register(dataObservationSource.connect());
-            sub.refresh();
+            boolean readInitially;
+            synchronized (subscriptionLock) {
+                readInitially = sub.readOnResync;
+                sub.initialReadDecided = true;
+            }
+            if (readInitially) sub.refresh();
             if (sub.stopped) throw new IllegalStateException("closed");
             sub.ready.complete(sub);
         } catch (Throwable failure) {
@@ -767,13 +795,19 @@ public final class GlobalDataManager implements AutoCloseable {
         final DataKey<T> key;
         final Executor callback;
         final DataListener<T> listener;
+        /** observeAndRead 会为该共享订阅启用自动补读，Binder 通知线程也会检查此标记。 */
+        volatile boolean readOnResync;
+        /** 受 subscriptionLock 保护，用于判断首次注册任务还能否接纳读回请求。 */
+        boolean initialReadDecided;
 
         /** 每个订阅单独包装 SerialExecutor，保持它自己的回调顺序。 */
-        DataSub(DataObserveIdentity identity, DataKey<T> key, Executor callback, DataListener<T> listener) {
+        DataSub(DataObserveIdentity identity, DataKey<T> key, Executor callback, DataListener<T> listener,
+                boolean readNow) {
             this.identity = identity;
             this.key = key;
             this.callback = new SerialExecutor(callback);
             this.listener = listener;
+            this.readOnResync = readNow;
         }
 
         /** 注册单个 Key；远端只返回 ID，初始快照由 refresh 单独读取。 */
@@ -799,8 +833,9 @@ public final class GlobalDataManager implements AutoCloseable {
             if (stopped) return;
             TLog.w(TAG, "data resync required id=" + id);
             TLog.d(TAG, "data resync epoch=" + epoch + " " + TLog.address(key));
+            boolean readAfterSignal = readOnResync;
             resync();
-            queueRefresh();
+            if (readAfterSignal) queueRefresh();
         }
 
         private void queueRefresh() {

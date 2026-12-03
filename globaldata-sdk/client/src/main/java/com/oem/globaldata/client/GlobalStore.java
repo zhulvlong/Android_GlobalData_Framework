@@ -137,15 +137,28 @@ public final class GlobalStore {
         return manager.read(key(name, codec));
     }
     /**
-     * 先订阅指定 Key，再读取一次当前值，后续通知也会触发重新读取。
+     * 订阅指定 Key，收到变更通知后读取当前值。需要初始快照时使用 observeAndRead。
      * @param name Key 名
      * @param codec 值的类型约定
      * @param callback 回调执行器
-     * @param listener 当前快照与错误的接收方
+     * @param listener 变更快照、重同步和错误的接收方
      * @return 需在生命周期结束时关闭的订阅句柄
      */
     public <T> CompletableFuture<Subscription> observe(String name, ValueCodec<T> codec,
                                                         Executor callback, DataListener<T> listener) {
+        return manager.observe(key(name, codec), callback, listener);
+    }
+
+    /**
+     * 订阅指定 Key 并读取一次当前值，后续变更通知也会触发重新读取。
+     * @param name Key 名
+     * @param codec 值的类型约定
+     * @param callback 回调执行器
+     * @param listener 初始和变更快照、重同步及错误的接收方
+     * @return 需在生命周期结束时关闭的订阅句柄
+     */
+    public <T> CompletableFuture<Subscription> observeAndRead(String name, ValueCodec<T> codec,
+            Executor callback, DataListener<T> listener) {
         return manager.observeAndRead(key(name, codec), callback, listener);
     }
 }

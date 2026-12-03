@@ -30,6 +30,7 @@ public final class MainActivity extends Activity {
         binding.memoryFloatButton.setOnClickListener(v -> open(MemoryFloatDemoActivity.class));
         binding.memoryDoubleButton.setOnClickListener(v -> open(MemoryDoubleDemoActivity.class));
         binding.memoryBooleanButton.setOnClickListener(v -> open(MemoryBooleanDemoActivity.class));
+        binding.observeButton.setOnClickListener(v -> open(ObserveDemoActivity.class));
         binding.observeAndReadButton.setOnClickListener(v -> open(ObserveAndReadDemoActivity.class));
         binding.memoryStringButton.setOnClickListener(v -> open(MemoryStringDemoActivity.class));
         binding.memoryObjectButton.setOnClickListener(v -> open(MemoryObjectDemoActivity.class));

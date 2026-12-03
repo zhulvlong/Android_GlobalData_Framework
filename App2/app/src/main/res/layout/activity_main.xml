@@ -83,6 +83,11 @@
                 android:id="@+id/memoryBooleanButton"
                 android:text="boolean 通知开关 · 读取/监听" />
             <Button
+                android:id="@+id/observeButton"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="仅监听数据变更" />
+            <Button
                 android:id="@+id/observeAndReadButton"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
