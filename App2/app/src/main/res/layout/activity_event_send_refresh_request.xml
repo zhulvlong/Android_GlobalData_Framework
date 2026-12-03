@@ -20,7 +20,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:id="@+id/explanation"
-                android:text="先在 App1 接收页授权 App2 发布并开始接收，再点击发送；离线事件不会补发。"
+                android:text="打开 App1 接收页并确认订阅成功，授权 App2 发布后再点击发送。离线事件不会补发。"
                 android:textSize="17sp" />
             <Button
                 android:layout_width="match_parent"

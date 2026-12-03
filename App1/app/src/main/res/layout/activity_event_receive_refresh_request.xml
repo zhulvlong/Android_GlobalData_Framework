@@ -20,18 +20,13 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:id="@+id/explanation"
-                android:text="App2 → App1：先授权 App2 发布，再保持本页监听，最后在 App2 发送。离线事件不补发。"
+                android:text="本页打开时自动订阅。确认订阅成功并授予 App2 发布权限后，可在 App2 发送。离线事件不补发。"
                 android:textSize="17sp" />
             <Button
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:id="@+id/grantButton"
-                android:text="1. 授予 App2 发布权限" />
-            <Button
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:id="@+id/listenButton"
-                android:text="2. 开始或重试接收" />
+                android:text="授予 App2 发布权限" />
         </LinearLayout>
     </ScrollView>
 </layout>

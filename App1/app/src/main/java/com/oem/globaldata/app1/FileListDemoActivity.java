@@ -1,23 +1,31 @@
 package com.oem.globaldata.app1;
 
+import android.app.Activity;
 import android.os.Bundle;
 import android.view.View;
 import android.widget.AdapterView;
+
 import com.oem.globaldata.app1.databinding.ActivityFileListDemoBinding;
 import com.oem.globaldata.client.DataKey;
+import com.oem.globaldata.client.GlobalDataManager;
+import com.oem.globaldata.client.GlobalDataSdk;
+import com.oem.globaldata.client.TLog;
 import com.oem.globaldata.client.WriteResult;
 import com.oem.globaldata.contracts.DeviceDataKeys;
 import com.oem.globaldata.ipc.Wire;
 
 /** App1 的文件持久化 List 页面：每种类型对应明确的业务 Key 与独立 Codec。 */
-public final class FileListDemoActivity extends DemoActivityBase {
+public final class FileListDemoActivity extends Activity {
+    private static final String TAG = "FileListDemoActivity";
+    private GlobalDataManager manager;
     private ActivityFileListDemoBinding binding;
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        TLog.d(TAG, "open page=" + TAG);
+        manager = GlobalDataSdk.connect(this);
         binding = ActivityFileListDemoBinding.inflate(getLayoutInflater());
         setContentView(binding.getRoot());
-        bindStatus(binding.status);
         binding.typeSelector.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
                 // 切换类型时换成该类型的可编辑样例，防止将上一类型文本误写到新 Key。
@@ -75,5 +83,33 @@ public final class FileListDemoActivity extends DemoActivityBase {
                 .whenComplete((written, error) -> report("List " + type,
                         written == null ? null : "present=true，revision=" + written.revision
                                 + "，epoch=" + written.serviceEpoch, error));
+    }
+
+    /** Future 完成后回主线程更新视图，页面销毁后忽略结果。 */
+    private void report(String action, Object result, Throwable error) {
+        if (error == null) TLog.d(TAG, "complete page=" + getClass().getSimpleName()
+                + " action=" + action + " resultType=" + (result == null ? "none" : result.getClass().getSimpleName()));
+        else TLog.w(TAG, "failed action=" + action + " type=" + error.getClass().getSimpleName());
+        runOnUiThread(() -> {
+            if (isDestroyed()) return;
+            binding.status.setText(error == null ? action + "成功：" + result
+                    : action + "失败：" + cause(error).getMessage());
+        });
+    }
+
+    private static Throwable cause(Throwable error) {
+        while (error.getCause() != null) error = error.getCause();
+        return error;
+    }
+
+    private void invalid(String message) {
+        TLog.d(TAG, "input rejected page=" + getClass().getSimpleName());
+        binding.status.setText(message);
+    }
+
+    @Override public void onDestroy() {
+        TLog.d(TAG, "close page=" + TAG);
+        manager.close();
+        super.onDestroy();
     }
 }

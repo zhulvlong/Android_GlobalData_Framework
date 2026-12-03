@@ -8,7 +8,6 @@
             <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
                 android:text="SQLite 持久化 · 原始字节。输入偶数位十六进制；Codecs.BYTES 不进行 Java 对象序列化。" />
             <Button android:id="@+id/readButton" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="单独读取字节" />
-            <Button android:id="@+id/listenButton" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="开始或重试监听" />
         </LinearLayout>
     </ScrollView>
 </layout>

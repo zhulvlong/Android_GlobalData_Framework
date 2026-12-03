@@ -1,13 +1,20 @@
 package com.oem.globaldata.app1;
 
+import android.app.Activity;
 import android.os.Bundle;
+
 import com.oem.globaldata.app1.databinding.ActivityMemoryLongDemoBinding;
 import com.oem.globaldata.client.DataKey;
+import com.oem.globaldata.client.GlobalDataManager;
+import com.oem.globaldata.client.GlobalDataSdk;
+import com.oem.globaldata.client.TLog;
 import com.oem.globaldata.contracts.DeviceDataKeys;
 import com.oem.globaldata.ipc.Wire;
 
 /** App1 演示内存暂存中的 long 累计传输字节数：授权 App2 后写入和修改。 */
-public final class MemoryLongDemoActivity extends DemoActivityBase {
+public final class MemoryLongDemoActivity extends Activity {
+    private static final String TAG = "MemoryLongDemoActivity";
+    private GlobalDataManager manager;
     private ActivityMemoryLongDemoBinding binding;
     /** 与 App2 共用同一业务地址，Codec 在 Contracts 中固定。 */
     private final DataKey<Long> key =
@@ -15,10 +22,11 @@ public final class MemoryLongDemoActivity extends DemoActivityBase {
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        TLog.d(TAG, "open page=" + TAG);
+        manager = GlobalDataSdk.connect(this);
         // 控件全部定义在 XML，通过 Data Binding 取得强类型字段。
         binding = ActivityMemoryLongDemoBinding.inflate(getLayoutInflater());
         setContentView(binding.getRoot());
-        bindStatus(binding.status);
         binding.initialButton.setOnClickListener(v -> write(4_294_967_296L));
         binding.updateButton.setOnClickListener(v -> writeInput());
     }
@@ -39,5 +47,33 @@ public final class MemoryLongDemoActivity extends DemoActivityBase {
                 .whenComplete((written, error) -> report("写入累计传输字节数",
                         written == null ? null : "值=" + value + "，revision=" + written.revision,
                         error));
+    }
+
+    /** Future 完成后回主线程更新视图，页面销毁后忽略结果。 */
+    private void report(String action, Object result, Throwable error) {
+        if (error == null) TLog.d(TAG, "complete page=" + getClass().getSimpleName()
+                + " action=" + action + " resultType=" + (result == null ? "none" : result.getClass().getSimpleName()));
+        else TLog.w(TAG, "failed action=" + action + " type=" + error.getClass().getSimpleName());
+        runOnUiThread(() -> {
+            if (isDestroyed()) return;
+            binding.status.setText(error == null ? action + "成功：" + result
+                    : action + "失败：" + cause(error).getMessage());
+        });
+    }
+
+    private static Throwable cause(Throwable error) {
+        while (error.getCause() != null) error = error.getCause();
+        return error;
+    }
+
+    private void invalid(String message) {
+        TLog.d(TAG, "input rejected page=" + getClass().getSimpleName());
+        binding.status.setText(message);
+    }
+
+    @Override public void onDestroy() {
+        TLog.d(TAG, "close page=" + TAG);
+        manager.close();
+        super.onDestroy();
     }
 }

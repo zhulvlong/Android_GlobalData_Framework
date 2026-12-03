@@ -1,98 +1,134 @@
 package com.oem.globaldata.app2;
 
+import android.app.Activity;
 import android.os.Bundle;
 import android.view.View;
 import android.widget.AdapterView;
+
 import com.oem.globaldata.app2.databinding.ActivityMemoryMapDemoBinding;
 import com.oem.globaldata.client.DataKey;
 import com.oem.globaldata.client.DataListener;
 import com.oem.globaldata.client.DataSnapshot;
+import com.oem.globaldata.client.GlobalDataException;
+import com.oem.globaldata.client.GlobalDataManager;
+import com.oem.globaldata.client.GlobalDataSdk;
+import com.oem.globaldata.client.TLog;
 import com.oem.globaldata.contracts.DeviceDataKeys;
+import com.oem.globaldata.ipc.Wire;
+
+import java.util.List;
 
 /** App2 的内存暂存 Map 页面：六种类型分别读取和监听各自的 Key。 */
-public final class MemoryMapDemoActivity extends DemoActivityBase {
+public final class MemoryMapDemoActivity extends Activity {
+    private static final String TAG = "MemoryMapDemoActivity";
+    private GlobalDataManager manager;
     private ActivityMemoryMapDemoBinding binding;
-    private int selectionGeneration;
+
+    private final List<DataKey<?>> keys = List.of(
+            DeviceDataKeys.memoryMapStringStringDisplayOptions(BuildConfig.SYSTEM_SCOPE),
+            DeviceDataKeys.memoryMapStringIntModuleRetryCounts(BuildConfig.SYSTEM_SCOPE),
+            DeviceDataKeys.memoryMapStringLongDeviceTransferTotalsBytes(BuildConfig.SYSTEM_SCOPE),
+            DeviceDataKeys.memoryMapStringFloatFeatureWeightRatios(BuildConfig.SYSTEM_SCOPE),
+            DeviceDataKeys.memoryMapStringDoubleSensorCalibrationOffsets(BuildConfig.SYSTEM_SCOPE),
+            DeviceDataKeys.memoryMapStringBooleanModuleEnabledStates(BuildConfig.SYSTEM_SCOPE));
+    /** 每个类型单独缓存最近的显示状态，切换时立即显示该类型已有的结果。 */
+    private final String[] latestStatus = new String[keys.size()];
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        TLog.d(TAG, "open page=" + TAG);
+        manager = GlobalDataSdk.connect(this);
         binding = ActivityMemoryMapDemoBinding.inflate(getLayoutInflater());
         setContentView(binding.getRoot());
-        bindStatus(binding.status);
         binding.typeSelector.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
-                // 旧回调带着上一代编号，即使迟到也不能覆盖新类型的状态。
-                ++selectionGeneration;
-                message("已切换到 " + parent.getItemAtPosition(position) + " Map，正在订阅");
-                listen();
+                showSelectedStatus(position);
             }
+
             @Override public void onNothingSelected(AdapterView<?> parent) {}
         });
         binding.readButton.setOnClickListener(v -> readOnce());
-        binding.listenButton.setOnClickListener(v -> listen());
-        // Spinner 通常自动通知默认项；某些 UI 时序下补一次初始订阅。
-        binding.typeSelector.post(() -> {
-            if (selectionGeneration == 0 && !isDestroyed()) {
-                ++selectionGeneration;
-                listen();
-            }
-        });
+
+        // 如果页面从创建起就要同时监听 A、B，在 onCreate 分别调用
+        // manager.observeAndRead(A, ...) 和 manager.observeAndRead(B, ...)。
+        // 两路各自接收回调，onDestroy 只需调用一次 manager.close()。本页同样为六个 Key 各注册一次。
+        for (int position = 0; position < keys.size(); position++) {
+            observeKey(position, keys.get(position));
+        }
     }
 
     private void readOnce() {
-        int token = selectionGeneration;
-        switch (binding.typeSelector.getSelectedItemPosition()) {
-            case 0: readKey(DeviceDataKeys.memoryMapStringStringDisplayOptions(BuildConfig.SYSTEM_SCOPE), token); return;
-            case 1: readKey(DeviceDataKeys.memoryMapStringIntModuleRetryCounts(BuildConfig.SYSTEM_SCOPE), token); return;
-            case 2: readKey(DeviceDataKeys.memoryMapStringLongDeviceTransferTotalsBytes(BuildConfig.SYSTEM_SCOPE), token); return;
-            case 3: readKey(DeviceDataKeys.memoryMapStringFloatFeatureWeightRatios(BuildConfig.SYSTEM_SCOPE), token); return;
-            case 4: readKey(DeviceDataKeys.memoryMapStringDoubleSensorCalibrationOffsets(BuildConfig.SYSTEM_SCOPE), token); return;
-            case 5: readKey(DeviceDataKeys.memoryMapStringBooleanModuleEnabledStates(BuildConfig.SYSTEM_SCOPE), token); return;
-            default: error("Map读取", new IllegalArgumentException("未知集合类型"));
-        }
+        int position = binding.typeSelector.getSelectedItemPosition();
+        if (position < 0) return;
+        manager.read(keys.get(position)).whenCompleteAsync((snapshot, failure) -> {
+            if (isDestroyed()) return;
+            if (failure == null) updateStatus(position, snapshotText(position, "读取", snapshot));
+            else updateStatus(position, failureMessage("Map读取", failure));
+        }, getMainExecutor());
     }
 
-    private void listen() {
-        int token = selectionGeneration;
-        switch (binding.typeSelector.getSelectedItemPosition()) {
-            case 0: listenKey(DeviceDataKeys.memoryMapStringStringDisplayOptions(BuildConfig.SYSTEM_SCOPE), token); return;
-            case 1: listenKey(DeviceDataKeys.memoryMapStringIntModuleRetryCounts(BuildConfig.SYSTEM_SCOPE), token); return;
-            case 2: listenKey(DeviceDataKeys.memoryMapStringLongDeviceTransferTotalsBytes(BuildConfig.SYSTEM_SCOPE), token); return;
-            case 3: listenKey(DeviceDataKeys.memoryMapStringFloatFeatureWeightRatios(BuildConfig.SYSTEM_SCOPE), token); return;
-            case 4: listenKey(DeviceDataKeys.memoryMapStringDoubleSensorCalibrationOffsets(BuildConfig.SYSTEM_SCOPE), token); return;
-            case 5: listenKey(DeviceDataKeys.memoryMapStringBooleanModuleEnabledStates(BuildConfig.SYSTEM_SCOPE), token); return;
-            default: error("Map监听", new IllegalArgumentException("未知集合类型"));
-        }
-    }
-
-    private <T> void readKey(DataKey<T> key, int token) {
-        manager.read(key).whenComplete((snapshot, failure) -> runOnUiThread(() -> {
-            // Future 可在后台完成；先回主线程再读 Spinner 并核对当前类型。
-            if (token != selectionGeneration || isDestroyed()) return;
-            if (failure != null) error("Map读取", failure);
-            else display("读取", snapshot);
-        }));
-    }
-
-    private <T> void listenKey(DataKey<T> key, int token) {
-        // keep 关闭旧 Subscription；回调再检查类型代数，避免旧 Key 的迟到结果串页。
-        keep(0, manager.observeAndRead(key, getMainExecutor(), new DataListener<T>() {
+    private <T> void observeKey(int position, DataKey<T> key) {
+        manager.observeAndRead(key, getMainExecutor(), new DataListener<T>() {
             @Override public void onChanged(DataSnapshot<T> snapshot) {
-                if (token == selectionGeneration && !isDestroyed()) display("监听", snapshot);
+                updateStatus(position, snapshotText(position, "监听", snapshot));
             }
+
             @Override public void onResyncRequired() {
-                if (token == selectionGeneration && !isDestroyed()) message("服务重启或通知溢出，正在重读");
+                updateStatus(position, "服务重启或通知溢出，正在重读");
             }
+
             @Override public void onError(Throwable failure) {
-                if (token == selectionGeneration && !isDestroyed()) error("Map监听", failure);
+                if (!isDestroyed()) updateStatus(position, failureMessage("Map监听", failure));
             }
-        }));
+        }).whenCompleteAsync((ignored, failure) -> {
+            if (!isDestroyed() && failure != null) {
+                updateStatus(position, failureMessage("Map订阅", failure));
+            }
+        }, getMainExecutor());
     }
 
-    private void display(String action, DataSnapshot<?> snapshot) {
-        message("Map " + binding.typeSelector.getSelectedItem() + " " + action
+    private void updateStatus(int position, String text) {
+        // 回调和选择器都在主线程，按注册时的类型索引保存，避免后台类型覆盖当前界面。
+        if (isDestroyed()) return;
+        latestStatus[position] = text;
+        if (position == binding.typeSelector.getSelectedItemPosition()) showSelectedStatus(position);
+    }
+
+    private void showSelectedStatus(int position) {
+        String text = latestStatus[position];
+        binding.status.setText(text == null ? "正在等待 " + binding.typeSelector.getItemAtPosition(position)
+                + " Map 的初始快照" : text);
+    }
+
+    private String snapshotText(int position, String action, DataSnapshot<?> snapshot) {
+        return "Map " + binding.typeSelector.getItemAtPosition(position) + " " + action
                 + "：present=" + snapshot.present + "，值="
                 + (snapshot.present ? snapshot.value : "尚未写入")
-                + "，revision=" + snapshot.revision + "，epoch=" + snapshot.serviceEpoch);
+                + "，revision=" + snapshot.revision + "，epoch=" + snapshot.serviceEpoch;
+    }
+
+    private String failureMessage(String action, Throwable failure) {
+        Throwable cause = failure;
+        // Future 的包装异常可剥离，但保留 GlobalDataException 的状态码以区分系统缺失和未授权。
+        while ((cause instanceof java.util.concurrent.CompletionException
+                || cause instanceof java.util.concurrent.ExecutionException)
+                && cause.getCause() != null) cause = cause.getCause();
+        TLog.w(TAG, "failed action=" + action + " cause=" + cause.getClass().getSimpleName());
+        String detail = cause.getMessage();
+        String hint = "";
+        if (cause instanceof GlobalDataException) {
+            int code = ((GlobalDataException) cause).status;
+            if (code == Wire.STORAGE_UNAVAILABLE) hint = "。请检查定制镜像中的 GlobalData 服务与 Bridge。";
+            else if (code == Wire.PERMISSION_DENIED) hint = "。请在 App1 对应页授权后重新打开本页。";
+            detail = "status=" + code + "，" + detail;
+        }
+        return action + "失败：" + detail + hint;
+    }
+
+    @Override public void onDestroy() {
+        TLog.d(TAG, "close page=" + TAG);
+        // SDK 会统一关闭本页注册的所有订阅，并释放连接和回调资源。
+        manager.close();
+        super.onDestroy();
     }
 }

@@ -27,11 +27,6 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:text="单独读取一次" />
-            <Button
-                android:id="@+id/listenButton"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:text="开始或重试监听" />
         </LinearLayout>
     </ScrollView>
 </layout>

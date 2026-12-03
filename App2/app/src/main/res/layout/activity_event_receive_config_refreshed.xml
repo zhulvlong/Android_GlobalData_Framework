@@ -22,11 +22,6 @@
                 android:id="@+id/explanation"
                 android:text="先在 App1 发送页授权订阅，再打开本页，最后让 App1 发送。事件不落盘、不补发。"
                 android:textSize="17sp" />
-            <Button
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:id="@+id/listenButton"
-                android:text="开始或重试接收" />
         </LinearLayout>
     </ScrollView>
 </layout>
