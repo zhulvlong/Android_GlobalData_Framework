@@ -6,6 +6,7 @@ filegroup {
         "java/com/android/server/globaldata/Backend.java",
         "java/com/android/server/globaldata/DataObservers.java",
         "java/com/android/server/globaldata/DatabaseBackend.java",
+        "java/com/android/server/globaldata/EventHub.java",
         "java/com/android/server/globaldata/FileBackend.java",
         "java/com/android/server/globaldata/StorageFiles.java",
         "java/com/android/server/globaldata/StorageQuota.java",
@@ -14,6 +15,7 @@ filegroup {
         "java/com/android/server/globaldata/TLog.java",
         "java/com/oem/globaldata/ipc/Wire.java",
         "java/com/oem/globaldata/ipc/IDataObserver.aidl",
+        "java/com/oem/globaldata/ipc/IEventListener.aidl",
     ],
     visibility: ["//frameworks/base/services/core/tests/globaldata"],
 }

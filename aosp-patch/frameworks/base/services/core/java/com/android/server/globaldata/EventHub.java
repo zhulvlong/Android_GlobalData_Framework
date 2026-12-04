@@ -7,8 +7,10 @@ import com.oem.globaldata.ipc.IEventListener;
 import com.oem.globaldata.ipc.Wire;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.NoSuchElementException;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -34,13 +36,19 @@ final class EventHub {
      * 投递与发布请求解耦，慢接收者不直接占用发布线程；
      * 队列有界，防止事件洪峰在 system_server 中积压无限任务。
      */
-    private final ThreadPoolExecutor queue = new ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS,
-            new ArrayBlockingQueue<>(256));
+    private final Executor queue;
     /** UID -> 当前秒的发布计数；由同步的 rate 方法保护。 */
     private final Map<Integer, Rate> rates = new HashMap<>();
     /** 单个 UID 在 elapsedRealtime 所属秒内的请求次数。 */
     private static final class Rate { long second; int count; }
-    EventHub(AccessController acl) { this.acl = acl; }
+    EventHub(AccessController acl) {
+        this(acl, new ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS, new ArrayBlockingQueue<>(256)));
+    }
+
+    EventHub(AccessController acl, Executor queue) {
+        this.acl = acl;
+        this.queue = queue;
+    }
     /** 客户端 Binder 死亡后释放订阅，避免僵尸监听占用 64 个名额。 */
     private final class Entry implements IBinder.DeathRecipient {
         /** 内部类日志标识。 */
@@ -84,10 +92,15 @@ final class EventHub {
     /** 用原登记 UID 校验取消操作，避免其他 App 猜中 ID 后移除其监听。 */
     void remove(long id, int uid) {
         TLog.d(TAG, "remove request id=" + id + " uid=" + uid);
-        // 订阅 ID 不是权限凭据；必须同时匹配创建它的 UID。
+        // 核对创建者，只由成功移除登记的线程解绑，避免并发清理重复操作。
         Entry entry = entries.get(id);
-        if (entry == null || entry.uid != uid) return;
-        entries.remove(id); entry.listener.asBinder().unlinkToDeath(entry, 0);
+        if (entry == null || entry.uid != uid || !entries.remove(id, entry)) return;
+        IBinder binder = entry.listener.asBinder();
+        try {
+            binder.unlinkToDeath(entry, 0);
+        } catch (NoSuchElementException ignored) {
+            // 死亡监听已不存在，登记也已移除，可以继续投递给其他订阅者。
+        }
         TLog.d(TAG, "removed id=" + id + " uid=" + uid);
     }
     /**
